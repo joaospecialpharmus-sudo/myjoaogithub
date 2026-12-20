@@ -6,8 +6,15 @@ import { createNinhoServer, hostAndOriginAreAllowed, makePairingCode } from '../
 import qrcode from 'qrcode-generator';
 import { createPairingUrl, readPairingCodeFromFragment } from '../public/pairing.js';
 import { isPictureInPictureActive, supportsPictureInPicture, togglePictureInPicture } from '../public/picture-in-picture.js';
+import { isFullscreen, supportsFullscreen, toggleFullscreen } from '../public/fullscreen.js';
 import { createSignalInbox } from '../public/signal-inbox.js';
 import { createCameraMediaConstraints } from '../public/camera-media.js';
+import {
+  forgetPairingToken,
+  isValidPairingToken,
+  loadPairingToken,
+  savePairingToken
+} from '../public/persistent-pairing.js';
 import {
   canUseLocalNotifications,
   getLocalNotificationAvailabilityMessage,
@@ -72,6 +79,61 @@ test('Picture-in-Picture detects standard and WebKit video APIs and reports unsu
 
   assert.equal(supportsPictureInPicture({}, {}), false);
   await assert.rejects(() => togglePictureInPicture({}, {}), /não oferece mini janela/);
+});
+
+test('fullscreen uses standard and WebKit video APIs and rejects unsupported browsers', async () => {
+  const video = {};
+  const container = {
+    async requestFullscreen() {
+      documentObject.fullscreenElement = container;
+    }
+  };
+  const documentObject = {
+    fullscreenEnabled: true,
+    fullscreenElement: null,
+    async exitFullscreen() {
+      documentObject.fullscreenElement = null;
+    }
+  };
+  assert.equal(supportsFullscreen(video, container, documentObject), true);
+  assert.equal(await toggleFullscreen(video, container, documentObject), true);
+  assert.equal(isFullscreen(video, container, documentObject), true);
+  assert.equal(await toggleFullscreen(video, container, documentObject), false);
+  assert.equal(isFullscreen(video, container, documentObject), false);
+
+  const webkitVideo = {
+    webkitSupportsFullscreen: true,
+    webkitDisplayingFullscreen: false,
+    webkitEnterFullscreen() {
+      webkitVideo.webkitDisplayingFullscreen = true;
+    },
+    webkitExitFullscreen() {
+      webkitVideo.webkitDisplayingFullscreen = false;
+    }
+  };
+  assert.equal(supportsFullscreen(webkitVideo, {}, {}), true);
+  assert.equal(await toggleFullscreen(webkitVideo, {}, {}), true);
+  assert.equal(isFullscreen(webkitVideo, {}, {}), true);
+  assert.equal(await toggleFullscreen(webkitVideo, {}, {}), false);
+  assert.equal(supportsFullscreen({}, {}, {}), false);
+  await assert.rejects(() => toggleFullscreen({}, {}, {}), /não oferece tela cheia/);
+});
+
+test('persistent pairing tokens are validated and saved only in browser storage', () => {
+  const values = new Map();
+  const storage = {
+    getItem: key => values.get(key) || null,
+    setItem: (key, value) => values.set(key, value),
+    removeItem: key => values.delete(key)
+  };
+  const token = Buffer.alloc(32, 7).toString('base64url');
+  assert.equal(isValidPairingToken(token), true);
+  assert.equal(isValidPairingToken('not-a-token'), false);
+  savePairingToken(storage, token);
+  assert.equal(loadPairingToken(storage), token);
+  forgetPairingToken(storage);
+  assert.equal(loadPairingToken(storage), null);
+  assert.throws(() => savePairingToken(storage, 'invalid'), /inválida/);
 });
 
 test('local notifications require secure context and support service-worker or page notification APIs', async () => {
@@ -216,9 +278,32 @@ function nextMessage(ws) {
   });
 }
 
+function nextMessages(ws, count) {
+  return new Promise((resolve, reject) => {
+    const messages = [];
+    const onMessage = data => {
+      messages.push(JSON.parse(data.toString()));
+      if (messages.length === count) {
+        cleanup();
+        resolve(messages);
+      }
+    };
+    const onError = error => {
+      cleanup();
+      reject(error);
+    };
+    const cleanup = () => {
+      ws.off('message', onMessage);
+      ws.off('error', onError);
+    };
+    ws.on('message', onMessage);
+    ws.on('error', onError);
+  });
+}
+
 function getWithHeaders(port, headers) {
   return new Promise((resolve, reject) => {
-    const request = httpRequest({ host: '127.0.0.1', port, path: '/healthz', headers }, response => {
+    const request = httpRequest({ host: '127.0.0.1', port, path: '/', headers }, response => {
       response.resume();
       response.on('end', () => resolve(response.statusCode));
     });
@@ -356,6 +441,7 @@ test('HTTP serves the app, refreshes the static cache, and never caches ICE conf
   assert.match(homeSource, /GEGCamera/);
   assert.match(homeSource, /Safari do iPhone/);
   assert.match(homeSource, /id="theme-toggle"/);
+  assert.match(homeSource, /id="saved-pairing-card"/);
   assert.match(homeSource, /Alerta de choro indisponível/);
   assert.match(homeSource, /Nível de áudio \(não é choro\)/);
   assert.match(homeSource, /microphone-level/);
@@ -366,6 +452,14 @@ test('HTTP serves the app, refreshes the static cache, and never caches ICE conf
   })).text();
   assert.match(appSource, /visibilitychange/);
   assert.doesNotMatch(appSource, /pagehide['"]\s*,\s*closeSession/);
+  const persistentPairingSource = await (await fetch(`${baseUrl}/persistent-pairing.js`, {
+    headers: { Host: `127.0.0.1:${address.port}` }
+  })).text();
+  assert.match(persistentPairingSource, /gegcamera-pair-token-v1/);
+  const fullscreenSource = await (await fetch(`${baseUrl}/fullscreen.js`, {
+    headers: { Host: `127.0.0.1:${address.port}` }
+  })).text();
+  assert.match(fullscreenSource, /webkitEnterFullscreen/);
 
   const styles = await fetch(`${baseUrl}/styles.css`, { headers: { Host: `127.0.0.1:${address.port}` } });
   assert.equal(styles.status, 200);
@@ -383,8 +477,10 @@ test('HTTP serves the app, refreshes the static cache, and never caches ICE conf
   const serviceWorker = await fetch(`${baseUrl}/sw.js`, { headers: { Host: `127.0.0.1:${address.port}` } });
   assert.equal(serviceWorker.status, 200);
   const serviceWorkerSource = await serviceWorker.text();
-  assert.match(serviceWorkerSource, /gegcamera-static-v7/);
+  const cacheVersion = serviceWorkerSource.match(/const CACHE_NAME = '([^']+)'/)?.[1];
+  assert.match(cacheVersion, /^gegcamera-static-v\d+$/);
   assert.match(serviceWorkerSource, /camera-media\.js/);
+  assert.match(serviceWorkerSource, /persistent-pairing\.js/);
   assert.match(serviceWorkerSource, /nursery-room\.svg/);
   assert.match(serviceWorkerSource, /notificationclick/);
 
@@ -408,6 +504,11 @@ test('HTTP serves the app, refreshes the static cache, and never caches ICE conf
   assert.equal(health.status, 200);
   assert.equal(health.headers.get('cache-control'), 'no-store, private');
   assert.deepEqual(await health.json(), { status: 'ok' });
+  const containerHealth = await fetch(`${baseUrl}/healthz`, {
+    headers: { Host: 'unlisted.example' }
+  });
+  assert.equal(containerHealth.status, 200);
+  assert.deepEqual(await containerHealth.json(), { status: 'ok' });
 
   const ice = await fetch(`${baseUrl}/api/ice`, { headers: { Host: `127.0.0.1:${address.port}` } });
   assert.equal(ice.status, 200);
@@ -535,4 +636,98 @@ test('pairing is single-use and relays the complete offer/answer/ICE signaling f
   assert.equal((await rejectedPromise).type, 'error');
 
   for (const ws of [camera, monitor, replay]) ws.close();
+});
+
+test('a persistent pairing resumes after either signaling socket disconnects without closing its peer', async () => {
+  const camera = await connect();
+  const createdPromise = nextMessage(camera);
+  camera.send(JSON.stringify({ type: 'create' }));
+  const created = await createdPromise;
+
+  const monitor = await connect();
+  const cameraConnectedPromise = nextMessage(camera);
+  const joinedPromise = nextMessage(monitor);
+  monitor.send(JSON.stringify({ type: 'join', code: created.code }));
+  const joined = await joinedPromise;
+  const initialCameraPeer = await cameraConnectedPromise;
+  assert.equal(joined.type, 'joined');
+  assert.match(joined.pairingToken, /^[A-Za-z0-9_-]{43}$/);
+  assert.equal(initialCameraPeer.pairingToken, joined.pairingToken);
+
+  const monitorDisconnected = nextMessage(camera);
+  monitor.close();
+  assert.deepEqual(await monitorDisconnected, { type: 'peer-disconnected' });
+  assert.equal(camera.readyState, WebSocket.OPEN);
+
+  const resumedMonitor = await connect();
+  const resumedMonitorMessages = nextMessages(resumedMonitor, 2);
+  const cameraResumedPromise = nextMessage(camera);
+  resumedMonitor.send(JSON.stringify({
+    type: 'resume',
+    role: 'monitor',
+    token: joined.pairingToken
+  }));
+  assert.deepEqual(await resumedMonitorMessages, [
+    { type: 'resumed', peerConnected: true },
+    { type: 'peer-connected', resumed: true }
+  ]);
+  assert.deepEqual(await cameraResumedPromise, { type: 'peer-connected', resumed: true });
+
+  const monitorDisconnectedAgain = nextMessage(resumedMonitor);
+  const cameraClosed = new Promise(resolve => camera.once('close', resolve));
+  camera.close();
+  assert.deepEqual(await monitorDisconnectedAgain, { type: 'peer-disconnected' });
+  await cameraClosed;
+
+  const resumedCamera = await connect();
+  const monitorCameraPeerConnected = nextMessage(resumedMonitor);
+  const resumedCameraMessages = nextMessages(resumedCamera, 2);
+  resumedCamera.send(JSON.stringify({
+    type: 'resume',
+    role: 'camera',
+    token: joined.pairingToken
+  }));
+  assert.deepEqual(await resumedCameraMessages, [
+    { type: 'resumed', peerConnected: true },
+    { type: 'peer-connected', resumed: true }
+  ]);
+  assert.deepEqual(await monitorCameraPeerConnected, { type: 'peer-connected', resumed: true });
+
+  const forwardedPromise = nextMessage(resumedMonitor);
+  resumedCamera.send(JSON.stringify({ type: 'signal', data: { type: 'offer', sdp: 'v=0\r\n' } }));
+  assert.deepEqual(await forwardedPromise, {
+    type: 'signal',
+    data: { type: 'offer', sdp: 'v=0\r\n' }
+  });
+
+  const cameraClosedAgain = new Promise(resolve => resumedCamera.once('close', resolve));
+  const monitorClosedAgain = new Promise(resolve => resumedMonitor.once('close', resolve));
+  resumedCamera.close();
+  resumedMonitor.close();
+  await Promise.all([cameraClosedAgain, monitorClosedAgain]);
+
+  const cameraAfterReload = await connect();
+  const cameraAfterReloadPromise = nextMessage(cameraAfterReload);
+  cameraAfterReload.send(JSON.stringify({
+    type: 'resume',
+    role: 'camera',
+    token: joined.pairingToken
+  }));
+  assert.deepEqual(await cameraAfterReloadPromise, { type: 'resumed', peerConnected: false });
+
+  const monitorAfterReload = await connect();
+  const cameraAfterReloadPeer = nextMessage(cameraAfterReload);
+  const monitorAfterReloadMessages = nextMessages(monitorAfterReload, 2);
+  monitorAfterReload.send(JSON.stringify({
+    type: 'resume',
+    role: 'monitor',
+    token: joined.pairingToken
+  }));
+  assert.deepEqual(await monitorAfterReloadMessages, [
+    { type: 'resumed', peerConnected: true },
+    { type: 'peer-connected', resumed: true }
+  ]);
+  assert.deepEqual(await cameraAfterReloadPeer, { type: 'peer-connected', resumed: true });
+
+  for (const ws of [cameraAfterReload, monitorAfterReload]) ws.close();
 });

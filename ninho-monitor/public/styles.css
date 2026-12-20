@@ -459,6 +459,11 @@ input[type="checkbox"], input[type="range"] { accent-color: var(--color-brand); 
 
 .join-card { max-width: 520px; }
 .join-card .status-text { margin-bottom: 0; }
+.saved-pairing-card { margin-bottom: 16px; }
+.saved-pairing-card h2 { margin: 0 0 8px; color: var(--color-ink); font-family: var(--font-display); font-size: 21px; }
+.saved-pairing-card p { color: var(--color-muted); font-size: 14px; line-height: 1.6; }
+.saved-pairing-forget { display: block; margin: 9px auto 0; }
+#forget-camera-pairing { width: 100%; }
 .monitor-session { margin-top: 24px; }
 .monitor-topline { display: flex; margin-bottom: 10px; align-items: center; justify-content: space-between; gap: 12px; }
 .connection-badge { color: var(--color-ink); }
@@ -528,6 +533,7 @@ input[type="checkbox"], input[type="range"] { accent-color: var(--color-brand); 
   .pairing-qr-wrap p { margin: 0; }
   .pairing-actions { width: 100%; flex-direction: column; }
   .pairing-card .secondary-button { width: 100%; }
+  .saved-pairing-card { padding: 18px; }
   .monitor-topline { align-items: flex-start; }
   .control-grid { grid-template-columns: 1fr; }
   .pip-actions { align-items: stretch; flex-direction: column; }

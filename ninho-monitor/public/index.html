@@ -102,6 +102,8 @@
             <meter id="microphone-level" min="0" max="100" value="0" aria-label="Nível de som recebido pelo microfone"></meter>
             <p id="microphone-status" class="fine-print" role="status" aria-live="polite">A medição local começa quando a câmera for iniciada. O app não reproduz nem envia o som de volta à câmera.</p>
             <button id="start-camera" class="primary-button" type="button">Iniciar câmera e criar código</button>
+            <button id="forget-camera-pairing" class="text-button saved-pairing-forget" type="button" hidden>Esquecer monitor salvo neste aparelho</button>
+            <p id="camera-pairing-note" class="fine-print" hidden>Este aparelho retomará o vínculo salvo ao iniciar. A credencial fica neste navegador; não a compartilhe.</p>
             <p class="fine-print">O navegador pedirá acesso à câmera e ao microfone. Os dispositivos só são capturados depois do seu consentimento. O áudio usa captação sem cancelamento de eco, supressão de ruído ou ganho automático, quando o navegador respeita essas opções.</p>
           </div>
         </div>
@@ -132,7 +134,14 @@
         <div class="screen-heading">
           <p class="eyebrow">APARELHO DO MONITOR</p>
           <h1>Conecte-se à câmera</h1>
-          <p>Digite o código de uso único mostrado no outro aparelho.</p>
+          <p>Conecte pelo código inicial ou retome o vínculo salvo neste navegador.</p>
+        </div>
+        <div id="saved-pairing-card" class="join-card saved-pairing-card" hidden>
+          <h2>Monitor salvo neste aparelho</h2>
+          <p>Este navegador guarda uma credencial privada para retomar o vínculo sem um novo código. Inicie a câmera no outro aparelho.</p>
+          <button id="resume-pairing" class="primary-button" type="button">Conectar à câmera salva</button>
+          <button id="forget-monitor-pairing" class="text-button saved-pairing-forget" type="button">Esquecer vínculo neste aparelho</button>
+          <p class="fine-print">Quem tiver acesso a este navegador pode usar o vínculo. Esquecer remove apenas a cópia local deste aparelho.</p>
         </div>
         <form id="join-form" class="join-card">
           <label for="pairing-input">Código de pareamento</label>
@@ -154,7 +163,9 @@
             <span class="video-label">GEGCAMERA · AO VIVO</span>
           </div>
           <div class="pip-actions">
+            <button id="fullscreen-button" class="secondary-button" type="button" disabled>Abrir em tela cheia</button>
             <button id="pip-button" class="secondary-button" type="button" disabled>Abrir em mini janela</button>
+            <p id="fullscreen-status" class="fine-print" role="status" aria-live="polite">A tela cheia ficará disponível quando houver vídeo e o navegador oferecer suporte.</p>
             <p id="pip-status" class="fine-print" role="status" aria-live="polite">A mini janela ficará disponível quando houver vídeo e o navegador oferecer suporte.</p>
           </div>
           <div class="control-card">

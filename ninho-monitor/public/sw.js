@@ -1,4 +1,4 @@
-const CACHE_NAME = 'gegcamera-static-v7';
+const CACHE_NAME = 'gegcamera-static-v8';
 const STATIC_ASSETS = [
   '/',
   '/index.html',
@@ -7,8 +7,10 @@ const STATIC_ASSETS = [
   '/pairing.js',
   '/signal-inbox.js',
   '/picture-in-picture.js',
+  '/fullscreen.js',
   '/local-notifications.js',
   '/camera-media.js',
+  '/persistent-pairing.js',
   '/vendor/qrcode.mjs',
   '/manifest.webmanifest',
   '/icon.svg',

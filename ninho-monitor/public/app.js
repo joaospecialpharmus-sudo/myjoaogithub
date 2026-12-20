@@ -10,6 +10,12 @@ import {
 } from './local-notifications.js';
 import { createSignalInbox } from './signal-inbox.js';
 import { createCameraMediaConstraints } from './camera-media.js';
+import { isFullscreen, supportsFullscreen, toggleFullscreen } from './fullscreen.js';
+import {
+  forgetPairingToken,
+  loadPairingToken,
+  savePairingToken
+} from './persistent-pairing.js';
 
 const $ = selector => document.querySelector(selector);
 const homeScreen = $('#home-screen');
@@ -46,6 +52,12 @@ const lastAlertAt = new Map();
 let pendingIceCandidates = [];
 let pairingUrl;
 let peerConnectTimer;
+let reconnectTimer;
+let reconnectDelay = 1000;
+let pairingToken;
+let makingOffer = false;
+let iceRestartTimer;
+let iceRestartAttempts = 0;
 const pendingMonitorSignals = createSignalInbox();
 
 function showScreen(screen) {
@@ -66,6 +78,70 @@ function explainError(error) {
 function websocketUrl() {
   const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
   return `${scheme}//${location.host}/signal`;
+}
+
+function getSavedPairingToken() {
+  try {
+    return loadPairingToken(window.localStorage);
+  } catch {
+    return null;
+  }
+}
+
+function rememberPairingToken(token) {
+  try {
+    savePairingToken(window.localStorage, token);
+    pairingToken = token;
+    $('#forget-camera-pairing').hidden = false;
+    $('#camera-pairing-note').hidden = false;
+    $('#saved-pairing-card').hidden = false;
+    return true;
+  } catch {
+    reportError('O vínculo funcionou, mas o navegador não permitiu salvá-lo. Será necessário parear novamente com código.');
+    return false;
+  }
+}
+
+function forgetSavedPairing() {
+  if (!window.confirm('Remover o vínculo salvo deste navegador? A cópia no outro aparelho não será apagada.')) return;
+  try {
+    forgetPairingToken(window.localStorage);
+    pairingToken = undefined;
+    $('#forget-camera-pairing').hidden = true;
+    $('#camera-pairing-note').hidden = true;
+    $('#saved-pairing-card').hidden = true;
+    const message = 'Vínculo removido deste aparelho. A cópia no outro aparelho continua válida.';
+    if (selectedRole === 'camera') cameraStatus.textContent = message;
+    else monitorStatus.textContent = message;
+  } catch {
+    reportError('O navegador não permitiu remover a credencial salva.');
+  }
+}
+
+function schedulePersistentReconnect() {
+  if (reconnectTimer || !selectedRole) return;
+  pairingToken = pairingToken || getSavedPairingToken();
+  if (!pairingToken) return;
+  const delay = reconnectDelay;
+  reconnectDelay = Math.min(reconnectDelay * 2, 15000);
+  reportError(`Sinalização interrompida. Tentando retomar o vínculo em ${Math.ceil(delay / 1000)} s…`);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = undefined;
+    resumePersistentPairing().catch(() => schedulePersistentReconnect());
+  }, delay);
+}
+
+async function resumePersistentPairing() {
+  if (!selectedRole) return;
+  pairingToken = pairingToken || getSavedPairingToken();
+  if (!pairingToken) {
+    reportError('Não há vínculo salvo neste navegador. Será necessário parear com um novo código.');
+    return;
+  }
+  const ws = await connectSocket(handleRoleMessage);
+  socket = ws;
+  reconnectDelay = 1000;
+  ws.send(JSON.stringify({ type: 'resume', role: selectedRole, token: pairingToken }));
 }
 
 function connectSocket(onMessage) {
@@ -95,9 +171,15 @@ function connectSocket(onMessage) {
       }
     });
     ws.addEventListener('close', event => {
-      if (event.code !== 1000 && event.code !== 1001) reportError('A conexão com o servidor foi encerrada.');
+      if (ws !== socket) return;
+      if (event.code !== 1000 && event.code !== 1001) schedulePersistentReconnect();
     });
   });
+}
+
+function handleRoleMessage(message) {
+  if (selectedRole === 'camera') handleCameraMessage(message);
+  else if (selectedRole === 'monitor') handleMonitorMessage(message);
 }
 
 function reportError(message) {
@@ -109,8 +191,11 @@ function reportError(message) {
 }
 
 function closeSession() {
+  clearTimeout(reconnectTimer);
+  reconnectTimer = undefined;
   clearInterval(pairTimer);
   clearTimeout(peerConnectTimer);
+  clearTimeout(iceRestartTimer);
   stopLocalAlerts();
   lastAlertAt.clear();
   clearTimeout(motionTimer);
@@ -256,6 +341,34 @@ function sendSignal(data) {
   if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'signal', data }));
 }
 
+function scheduleIceRestart(activePeer, role, delayMs) {
+  if (role !== 'camera' || activePeer !== peer || iceRestartTimer) return;
+  if (iceRestartAttempts >= 3) {
+    reportError('A mídia ainda não voltou. Confira a rede ou configure TURN; tente encerrar e retomar o vínculo salvo.');
+    return;
+  }
+  iceRestartTimer = setTimeout(async () => {
+    iceRestartTimer = undefined;
+    if (activePeer !== peer || activePeer.connectionState === 'connected') return;
+    if (activePeer.signalingState !== 'stable') {
+      scheduleIceRestart(activePeer, role, 2000);
+      return;
+    }
+    try {
+      if (typeof activePeer.restartIce === 'function') {
+        activePeer.restartIce();
+      } else {
+        await activePeer.setLocalDescription(await activePeer.createOffer({ iceRestart: true }));
+        sendSignal({ type: 'offer', sdp: activePeer.localDescription.sdp });
+      }
+      iceRestartAttempts += 1;
+    } catch (error) {
+      reportError(`Não foi possível reiniciar a conexão de mídia: ${explainError(error)}`);
+      scheduleIceRestart(activePeer, role, 3000);
+    }
+  }, delayMs);
+}
+
 function createPeer(configuration, role) {
   if (!('RTCPeerConnection' in window)) throw new Error('Este navegador não oferece WebRTC.');
   pendingIceCandidates = [];
@@ -269,10 +382,11 @@ function createPeer(configuration, role) {
     else $('#pairing-status').textContent = message;
   }, 30000);
   peer.onicecandidate = event => {
-    if (event.candidate) sendSignal({ type: 'candidate', candidate: event.candidate.toJSON() });
+    if (activePeer === peer && event.candidate) sendSignal({ type: 'candidate', candidate: event.candidate.toJSON() });
   };
-  peer.oniceconnectionstatechange = () => {
-    const state = peer?.iceConnectionState;
+  activePeer.oniceconnectionstatechange = () => {
+    if (activePeer !== peer) return;
+    const state = activePeer.iceConnectionState;
     const messages = {
       checking: 'Procurando uma rota de mídia entre os aparelhos (ICE)…',
       connected: 'Rota de mídia encontrada; concluindo a conexão segura.',
@@ -285,21 +399,30 @@ function createPeer(configuration, role) {
     if (role === 'monitor') $('#connection-detail').textContent = messages[state];
     else $('#pairing-status').textContent = messages[state];
     if (state === 'failed') reportError(messages[state]);
+    if (state === 'connected' || state === 'completed') {
+      clearTimeout(iceRestartTimer);
+      iceRestartAttempts = 0;
+    } else if (state === 'disconnected' || state === 'failed') {
+      scheduleIceRestart(activePeer, role, state === 'failed' ? 0 : 3000);
+    }
   };
-  peer.onicegatheringstatechange = () => {
-    if (role === 'monitor' && peer?.iceGatheringState === 'gathering'
-      && peer.iceConnectionState === 'new') {
+  activePeer.onicegatheringstatechange = () => {
+    if (activePeer !== peer) return;
+    if (role === 'monitor' && activePeer.iceGatheringState === 'gathering'
+      && activePeer.iceConnectionState === 'new') {
       $('#connection-detail').textContent = 'Coletando rotas de rede para tentar estabelecer a conexão…';
     }
   };
-  peer.onicecandidateerror = event => {
-    if (role === 'monitor' && peer?.iceConnectionState !== 'connected') {
+  activePeer.onicecandidateerror = event => {
+    if (activePeer !== peer) return;
+    if (role === 'monitor' && activePeer.iceConnectionState !== 'connected') {
       const code = event.errorCode ? ` (${event.errorCode})` : '';
       $('#connection-detail').textContent = `Um servidor STUN/TURN não respondeu${code}. Verifique a rede ou configure TURN.`;
     }
   };
-  peer.onconnectionstatechange = () => {
-    const state = peer?.connectionState;
+  activePeer.onconnectionstatechange = () => {
+    if (activePeer !== peer) return;
+    const state = activePeer.connectionState;
     if (role === 'monitor') {
       const badge = $('#connection-badge');
       badge.lastChild.textContent = ` ${state === 'connected' ? 'Conectado ponto a ponto' : state === 'failed' ? 'Conexão indisponível' : state === 'disconnected' ? 'Conexão interrompida' : 'Conectando'}`;
@@ -321,20 +444,29 @@ function createPeer(configuration, role) {
     for (const track of localStream.getTracks()) peer.addTrack(track, localStream);
     dataChannel = peer.createDataChannel('ninho-controls');
     bindDataChannel(dataChannel);
-    peer.onnegotiationneeded = async () => {
+    activePeer.onnegotiationneeded = async () => {
+      if (makingOffer || activePeer !== peer || activePeer.signalingState !== 'stable') return;
+      makingOffer = true;
       try {
-        await peer.setLocalDescription(await peer.createOffer());
-        sendSignal({ type: 'offer', sdp: peer.localDescription.sdp });
+        await activePeer.setLocalDescription(await activePeer.createOffer());
+        sendSignal({ type: 'offer', sdp: activePeer.localDescription.sdp });
       } catch (error) {
         reportError(`Não foi possível iniciar a conexão: ${explainError(error)}`);
+      } finally {
+        makingOffer = false;
       }
     };
   } else {
-    peer.ondatachannel = event => {
+    activePeer.ondatachannel = event => {
+      if (activePeer !== peer) {
+        event.channel.close();
+        return;
+      }
       dataChannel = event.channel;
       bindDataChannel(dataChannel);
     };
-    peer.ontrack = event => {
+    activePeer.ontrack = event => {
+      if (activePeer !== peer) return;
       remoteVideo.srcObject = event.streams[0] || new MediaStream([event.track]);
       $('#monitor-placeholder').hidden = true;
       $('#connection-detail').textContent = 'Mídia recebida. Iniciando reprodução neste aparelho…';
@@ -347,6 +479,7 @@ function createPeer(configuration, role) {
 
 function bindDataChannel(channel) {
   channel.onopen = () => {
+    if (channel !== dataChannel) return;
     enableRemoteControls(true);
     if (selectedRole === 'camera') {
       sendControlMessage({ type: 'capabilities', capabilities: getCameraCapabilities() });
@@ -354,8 +487,11 @@ function bindDataChannel(channel) {
       sendControl('resolution', Number($('#resolution-select').value));
     }
   };
-  channel.onclose = () => enableRemoteControls(false);
+  channel.onclose = () => {
+    if (channel === dataChannel) enableRemoteControls(false);
+  };
   channel.onmessage = event => {
+    if (channel !== dataChannel) return;
     let message;
     try {
       message = JSON.parse(event.data);
@@ -416,6 +552,7 @@ function configureRemoteControls() {
 
 async function startCamera() {
   selectedRole = 'camera';
+  pairingToken = getSavedPairingToken() || undefined;
   cameraStatus.textContent = '';
   $('#start-camera').disabled = true;
   let meterContext;
@@ -434,9 +571,22 @@ async function startCamera() {
     $('#camera-live').hidden = false;
     await refreshDevices();
     cameraStatus.textContent = 'Conectando ao serviço de sinalização…';
-    socket = await connectSocket(handleCameraMessage);
+    try {
+      socket = await connectSocket(handleRoleMessage);
+    } catch (error) {
+      if (pairingToken) {
+        reportError(`Câmera ativa. ${explainError(error)} Tentando retomar o vínculo salvo…`);
+        schedulePersistentReconnect();
+        return;
+      }
+      throw error;
+    }
     cameraStatus.textContent = '';
-    socket.send(JSON.stringify({ type: 'create' }));
+    if (pairingToken) {
+      socket.send(JSON.stringify({ type: 'resume', role: 'camera', token: pairingToken }));
+    } else {
+      socket.send(JSON.stringify({ type: 'create' }));
+    }
   } catch (error) {
     cameraStatus.textContent = explainError(error);
     meterContext?.close().catch(() => {});
@@ -472,12 +622,29 @@ function handleCameraMessage(message) {
         : 'Código expirado. Encerre e crie outro para tentar novamente.';
     }, 500);
   } else if (message.type === 'peer-connected') {
+    const saved = message.pairingToken ? rememberPairingToken(message.pairingToken) : false;
     clearInterval(pairTimer);
-    $('#pairing-status').textContent = 'Monitor conectado. Estabelecendo transmissão…';
+    $('#pairing-card').hidden = message.resumed === true;
+    $('#pairing-status').textContent = message.resumed
+      ? 'Vínculo retomado. Reconectando áudio e vídeo…'
+      : saved
+        ? 'Monitor conectado e vínculo salvo neste navegador. Estabelecendo transmissão…'
+        : 'Monitor conectado. Estabelecendo transmissão…';
     $('#connection-detail').textContent = 'Monitor pareado. Negociando a conexão WebRTC…';
+    if (message.resumed) resetPeerConnection();
     loadIceConfiguration()
-      .then(configuration => createPeer(configuration, 'camera'))
+      .then(configuration => {
+        iceConfiguration = configuration;
+        createPeer(configuration, 'camera');
+      })
       .catch(error => reportError(explainError(error)));
+  } else if (message.type === 'resumed') {
+    $('#pairing-card').hidden = true;
+    $('#pairing-status').textContent = message.peerConnected
+      ? 'Vínculo retomado. Reconectando áudio e vídeo…'
+      : 'Vínculo retomado. Aguardando a câmera do monitor ficar disponível…';
+    $('#start-camera').textContent = 'Vínculo salvo';
+    $('#start-camera').disabled = true;
   } else if (message.type === 'signal') {
     handleCameraSignal(message.data).catch(error => reportError(explainError(error)));
   } else if (message.type === 'error') {
@@ -485,8 +652,24 @@ function handleCameraMessage(message) {
   } else if (message.type === 'expired') {
     $('#pairing-status').textContent = 'Código expirado. Encerre e crie outro para tentar novamente.';
   } else if (message.type === 'peer-disconnected') {
-    $('#pairing-status').textContent = 'O outro aparelho desconectou.';
+    $('#pairing-status').textContent = 'O outro aparelho desconectou. Este vínculo pode ser retomado quando voltar.';
   }
+}
+
+function resetPeerConnection() {
+  clearTimeout(peerConnectTimer);
+  clearTimeout(iceRestartTimer);
+  iceRestartAttempts = 0;
+  if (dataChannel) dataChannel.close();
+  dataChannel = undefined;
+  if (peer) peer.close();
+  peer = undefined;
+  pendingIceCandidates = [];
+  pendingMonitorSignals.clear();
+  stopLocalAlerts();
+  remoteVideo.srcObject = null;
+  $('#monitor-placeholder').hidden = false;
+  enableRemoteControls(false);
 }
 
 async function handleCameraSignal(data) {
@@ -616,7 +799,7 @@ async function joinCamera(event) {
   monitorStatus.textContent = 'Conectando ao serviço de sinalização… Se a demo gratuita estiver suspensa, aguarde o serviço acordar.';
   try {
     iceConfiguration = await loadIceConfiguration();
-    socket = await connectSocket(handleMonitorMessage);
+    socket = await connectSocket(handleRoleMessage);
     socket.send(JSON.stringify({ type: 'join', code }));
     monitorStatus.textContent = 'Validando código…';
   } catch (error) {
@@ -625,12 +808,36 @@ async function joinCamera(event) {
   }
 }
 
+async function resumeSavedMonitor() {
+  selectedRole = 'monitor';
+  pairingToken = getSavedPairingToken() || undefined;
+  if (!pairingToken) {
+    monitorStatus.textContent = 'Não há vínculo salvo neste navegador. Use o código temporário da câmera.';
+    $('#saved-pairing-card').hidden = true;
+    return;
+  }
+  $('#resume-pairing').disabled = true;
+  monitorStatus.textContent = 'Retomando vínculo salvo…';
+  try {
+    iceConfiguration = await loadIceConfiguration();
+    socket = await connectSocket(handleRoleMessage);
+    socket.send(JSON.stringify({ type: 'resume', role: 'monitor', token: pairingToken }));
+  } catch (error) {
+    monitorStatus.textContent = explainError(error);
+    $('#resume-pairing').disabled = false;
+  }
+}
+
 function handleMonitorMessage(message) {
   if (message.type === 'joined') {
+    const saved = message.pairingToken ? rememberPairingToken(message.pairingToken) : false;
     $('#join-form').hidden = true;
+    $('#saved-pairing-card').hidden = true;
     $('#monitor-session').hidden = false;
     monitorStatus.textContent = '';
-    $('#connection-detail').textContent = 'Código aceito. Negociando a conexão de mídia…';
+    $('#connection-detail').textContent = saved
+      ? 'Vínculo salvo neste navegador. Negociando a conexão de mídia…'
+      : 'Código aceito. Negociando a conexão de mídia…';
     try {
       createPeer(iceConfiguration, 'monitor');
       pendingMonitorSignals.flush(handleMonitorSignal)
@@ -638,17 +845,35 @@ function handleMonitorMessage(message) {
     } catch (error) {
       reportError(explainError(error));
     }
+  } else if (message.type === 'resumed') {
+    $('#join-form').hidden = true;
+    $('#saved-pairing-card').hidden = true;
+    $('#monitor-session').hidden = false;
+    monitorStatus.textContent = '';
+    $('#connection-detail').textContent = message.peerConnected
+      ? 'Vínculo retomado. Reconectando transmissão segura…'
+      : 'Vínculo retomado. Aguardando a câmera ficar disponível…';
+    $('#connection-badge').lastChild.textContent = ' Vínculo salvo';
   } else if (message.type === 'signal') {
     pendingMonitorSignals.receive(message.data, data => handleMonitorSignal(data)
       .catch(error => reportError(`Não foi possível negociar a conexão: ${explainError(error)}`)));
   } else if (message.type === 'error') {
     monitorStatus.textContent = message.message;
     $('#join-button').disabled = false;
+    $('#resume-pairing').disabled = false;
     socket?.close(1000, 'Pareamento recusado');
     socket = undefined;
   } else if (message.type === 'peer-disconnected') {
-    reportError('O navegador da câmera perdeu a sinalização. Mantenha as duas páginas abertas; se a conexão não voltar, será necessário parear novamente.');
+    reportError('A câmera desconectou. O vínculo salvo permite retomá-lo quando ela voltar.');
     $('#connection-badge').lastChild.textContent = ' Sinalização interrompida';
+  } else if (message.type === 'peer-connected' && message.resumed === true) {
+    resetPeerConnection();
+    $('#connection-detail').textContent = 'A câmera voltou. Negociando a conexão de mídia…';
+    try {
+      createPeer(iceConfiguration, 'monitor');
+    } catch (error) {
+      reportError(explainError(error));
+    }
   } else if (message.type === 'expired') {
     monitorStatus.textContent = 'O código expirou. Peça outro código à câmera.';
   }
@@ -682,6 +907,45 @@ function updatePictureInPictureButton() {
     status.textContent = 'A mini janela ficará disponível quando a reprodução do vídeo começar.';
   } else {
     status.textContent = 'Abra a mini janela por este botão. O navegador pode interromper áudio ou vídeo em segundo plano.';
+  }
+}
+
+function updateFullscreenButton() {
+  const button = $('#fullscreen-button');
+  const status = $('#fullscreen-status');
+  const supported = supportsFullscreen(remoteVideo, $('.monitor-video-wrap'), document);
+  const videoReady = Boolean(remoteVideo.srcObject
+    && !remoteVideo.paused
+    && remoteVideo.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA);
+  button.disabled = !supported || !videoReady;
+  button.textContent = isFullscreen(remoteVideo, $('.monitor-video-wrap'), document)
+    ? 'Sair da tela cheia'
+    : 'Abrir em tela cheia';
+  if (!supported) {
+    status.textContent = 'Tela cheia não disponível neste navegador. Gire o celular ou use os controles de zoom do navegador.';
+  } else if (!videoReady) {
+    status.textContent = 'A tela cheia ficará disponível quando a reprodução do vídeo começar.';
+  } else {
+    status.textContent = 'Toque para ampliar o vídeo. Alguns navegadores móveis usam a tela cheia nativa.';
+  }
+}
+
+async function handleFullscreenClick() {
+  if (!supportsFullscreen(remoteVideo, $('.monitor-video-wrap'), document)) {
+    updateFullscreenButton();
+    return;
+  }
+  if (!remoteVideo.srcObject || remoteVideo.paused) {
+    $('#fullscreen-status').textContent = 'Aguarde a reprodução do vídeo antes de abrir a tela cheia.';
+    return;
+  }
+  try {
+    await toggleFullscreen(remoteVideo, $('.monitor-video-wrap'), document);
+    updateFullscreenButton();
+  } catch (error) {
+    $('#fullscreen-status').textContent = error?.name === 'NotAllowedError'
+      ? 'O navegador bloqueou a tela cheia. Toque novamente após iniciar o vídeo.'
+      : error?.message || 'Não foi possível ampliar o vídeo neste navegador.';
   }
 }
 
@@ -919,6 +1183,7 @@ function consumePairingFragment() {
   if (code) {
     $('#pairing-input').value = code;
     monitorStatus.textContent = 'Link de pareamento recebido. Confira o aparelho da câmera e toque em Conectar.';
+    $('#saved-pairing-card').hidden = !getSavedPairingToken();
     showScreen(monitorScreen);
   }
 }
@@ -927,9 +1192,16 @@ for (const button of document.querySelectorAll('[data-role]')) {
   button.addEventListener('click', () => {
     if (button.dataset.role === 'camera') {
       selectedRole = 'camera';
+      pairingToken = getSavedPairingToken() || undefined;
+      $('#forget-camera-pairing').hidden = !pairingToken;
+      $('#camera-pairing-note').hidden = !pairingToken;
+      if (pairingToken) $('#start-camera').textContent = 'Iniciar câmera e retomar vínculo salvo';
       showScreen(cameraScreen);
     } else {
       selectedRole = 'monitor';
+      pairingToken = getSavedPairingToken() || undefined;
+      $('#saved-pairing-card').hidden = !pairingToken;
+      $('#resume-pairing').disabled = false;
       showScreen(monitorScreen);
     }
   });
@@ -945,19 +1217,29 @@ document.querySelectorAll('[data-home]').forEach(button => button.addEventListen
 }));
 $('#start-camera').addEventListener('click', startCamera);
 $('#join-form').addEventListener('submit', joinCamera);
+$('#resume-pairing').addEventListener('click', resumeSavedMonitor);
+$('#forget-camera-pairing').addEventListener('click', forgetSavedPairing);
+$('#forget-monitor-pairing').addEventListener('click', forgetSavedPairing);
 $('#end-session').addEventListener('click', () => {
   closeSession();
   $('#join-button').disabled = false;
   $('#monitor-status').textContent = 'Conexão encerrada.';
 });
 $('#play-video').addEventListener('click', playRemoteVideo);
+$('#fullscreen-button').addEventListener('click', handleFullscreenClick);
 $('#pip-button').addEventListener('click', handlePictureInPictureClick);
+document.addEventListener('fullscreenchange', updateFullscreenButton);
+remoteVideo.addEventListener('webkitbeginfullscreen', updateFullscreenButton);
+remoteVideo.addEventListener('webkitendfullscreen', updateFullscreenButton);
 remoteVideo.addEventListener('loadeddata', updatePictureInPictureButton);
 remoteVideo.addEventListener('playing', updatePictureInPictureButton);
 remoteVideo.addEventListener('pause', updatePictureInPictureButton);
 remoteVideo.addEventListener('enterpictureinpicture', updatePictureInPictureButton);
 remoteVideo.addEventListener('leavepictureinpicture', updatePictureInPictureButton);
 remoteVideo.addEventListener('webkitpresentationmodechanged', updatePictureInPictureButton);
+remoteVideo.addEventListener('loadeddata', updateFullscreenButton);
+remoteVideo.addEventListener('playing', updateFullscreenButton);
+remoteVideo.addEventListener('pause', updateFullscreenButton);
 $('#camera-select').addEventListener('change', () => replaceDevice('video', cameraSelect.value));
 $('#microphone-select').addEventListener('change', () => replaceDevice('audio', microphoneSelect.value));
 $('#copy-code').addEventListener('click', async () => {
@@ -1027,9 +1309,13 @@ window.matchMedia('(prefers-color-scheme: dark)').addEventListener?.('change', e
 });
 
 updatePictureInPictureButton();
+updateFullscreenButton();
 refreshNotificationControls();
 function resumeVisibleMedia() {
   if (document.visibilityState !== 'visible') return;
+  if (selectedRole && pairingToken && socket?.readyState === WebSocket.CLOSED) {
+    schedulePersistentReconnect();
+  }
   const audioTrack = localStream?.getAudioTracks()[0];
   if (selectedRole === 'camera') {
     updateMicrophoneStatus(audioTrack);

@@ -1,4 +1,4 @@
-import { createHmac, randomBytes } from 'node:crypto';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { createReadStream, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { isIP } from 'node:net';
@@ -24,8 +24,10 @@ const STATIC_FILES = new Set([
   '/pairing.js',
   '/signal-inbox.js',
   '/picture-in-picture.js',
+  '/fullscreen.js',
   '/local-notifications.js',
   '/camera-media.js',
+  '/persistent-pairing.js',
   '/vendor/qrcode.mjs',
   '/sw.js',
   '/manifest.webmanifest',
@@ -44,6 +46,10 @@ const MIME_TYPES = new Map([
 
 export function makePairingCode() {
   return randomBytes(24).toString('base64url');
+}
+
+function pairingTokenHash(token) {
+  return createHash('sha256').update(token).digest('base64url');
 }
 
 export function hostAndOriginAreAllowed(request, allowedHosts, requireOrigin = false) {
@@ -218,6 +224,7 @@ export function createNinhoServer({ env = process.env } = {}) {
   const config = getConfig(env);
   const trustProxy = env.TRUST_PROXY === 'true';
   const pendingPairings = new Map();
+  const persistentPairings = new Map();
   const activeSockets = new Set();
   const socketCountsByIp = new Map();
   const connectionRatesByIp = new Map();
@@ -236,11 +243,6 @@ export function createNinhoServer({ env = process.env } = {}) {
 
   const server = createServer((request, response) => {
     applySecurityHeaders(response);
-    if (!hostAndOriginAreAllowed(request, config.allowedHosts)) {
-      response.writeHead(403).end('Host ou origem não permitidos.');
-      return;
-    }
-
     const requestPath = pathnameFromRequest(request);
     if (!requestPath) {
       response.writeHead(400).end('Requisição inválida.');
@@ -254,6 +256,10 @@ export function createNinhoServer({ env = process.env } = {}) {
         return;
       }
       sendJson(response, 200, { status: 'ok' }, true);
+      return;
+    }
+    if (!hostAndOriginAreAllowed(request, config.allowedHosts)) {
+      response.writeHead(403).end('Host ou origem não permitidos.');
       return;
     }
     if (pathname === '/api/ice') {
@@ -364,7 +370,14 @@ export function createNinhoServer({ env = process.env } = {}) {
       if (message.type === 'create' && peer.role === null && Object.keys(message).length === 1) {
         let code = makePairingCode();
         while (pendingPairings.has(code)) code = makePairingCode();
-        const pairing = { code, camera: peer, monitor: null, expiresAt: Date.now() + PAIRING_TTL_MS };
+        const pairing = {
+          code,
+          camera: peer,
+          monitor: null,
+          expiresAt: Date.now() + PAIRING_TTL_MS,
+          persistentToken: randomBytes(32).toString('base64url'),
+          persistent: false
+        };
         peer.role = 'camera';
         peer.pairing = pairing;
         pendingPairings.set(code, pairing);
@@ -382,11 +395,63 @@ export function createNinhoServer({ env = process.env } = {}) {
         }
         pendingPairings.delete(message.code);
         pairing.monitor = peer;
+        pairing.persistent = true;
+        pairing.tokenHash = pairingTokenHash(pairing.persistentToken);
+        persistentPairings.set(pairing.tokenHash, pairing);
         peer.role = 'monitor';
         peer.pairing = pairing;
-        send({ type: 'joined' });
+        send({ type: 'joined', pairingToken: pairing.persistentToken });
         if (pairing.camera.ws.readyState === WebSocket.OPEN) {
-          pairing.camera.ws.send(JSON.stringify({ type: 'peer-connected' }));
+          pairing.camera.ws.send(JSON.stringify({
+            type: 'peer-connected',
+            pairingToken: pairing.persistentToken
+          }));
+        }
+        return;
+      }
+
+      if (message.type === 'resume' && peer.role === null && Object.keys(message).length === 3
+        && typeof message.token === 'string' && /^[A-Za-z0-9_-]{43}$/.test(message.token)
+        && ['camera', 'monitor'].includes(message.role)) {
+        let decodedToken;
+        try {
+          decodedToken = Buffer.from(message.token, 'base64url');
+        } catch {
+          fail('Credencial de pareamento inválida.');
+          return;
+        }
+        if (decodedToken.length !== 32 || decodedToken.toString('base64url') !== message.token) {
+          fail('Credencial de pareamento inválida.');
+          return;
+        }
+        const tokenHash = pairingTokenHash(message.token);
+        let pairing = persistentPairings.get(tokenHash);
+        if (!pairing) {
+          pairing = {
+            code: null,
+            camera: null,
+            monitor: null,
+            persistent: true,
+            tokenHash
+          };
+          persistentPairings.set(tokenHash, pairing);
+        }
+        const role = message.role;
+        const existingPeer = pairing[role];
+        if (existingPeer?.ws.readyState === WebSocket.OPEN) {
+          fail('Este aparelho já está conectado com este vínculo.');
+          return;
+        }
+        peer.role = role;
+        peer.pairing = pairing;
+        pairing[role] = peer;
+        const counterpart = pairing[role === 'camera' ? 'monitor' : 'camera'];
+        const peerConnected = counterpart?.ws.readyState === WebSocket.OPEN;
+        send({ type: 'resumed', peerConnected });
+        if (peerConnected) {
+          const messageData = { type: 'peer-connected', resumed: true };
+          counterpart.ws.send(JSON.stringify(messageData));
+          send(messageData);
         }
         return;
       }
@@ -432,6 +497,15 @@ export function createNinhoServer({ env = process.env } = {}) {
       if (!pairing) return;
       pendingPairings.delete(pairing.code);
       const counterpart = peer === pairing.camera ? pairing.monitor : pairing.camera;
+      if (pairing.persistent) {
+        if (pairing[peer.role] === peer) pairing[peer.role] = null;
+        if (counterpart?.ws.readyState === WebSocket.OPEN) {
+          counterpart.ws.send(JSON.stringify({ type: 'peer-disconnected' }));
+        } else if (pairing.camera === null && pairing.monitor === null) {
+          persistentPairings.delete(pairing.tokenHash);
+        }
+        return;
+      }
       if (counterpart?.ws.readyState === WebSocket.OPEN) {
         counterpart.ws.send(JSON.stringify({ type: 'peer-disconnected' }));
         counterpart.ws.close(1000, 'O outro aparelho desconectou');
