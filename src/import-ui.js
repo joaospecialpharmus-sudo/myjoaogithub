@@ -77,11 +77,9 @@ export function openStatementImport({ getEntries, onSave }) {
         );
       const buildEntry = async (row) => ({
         id: await importId(digest, row.index),
-        name: importedName(
-          context.bank,
-          row.purchaseDate || context.due,
-          row.description,
-        ),
+        name: importedName(row.description),
+        bank: context.bank,
+        purchase_date: row.purchaseDate || context.due,
         cents: row.cents,
         date: context.due,
         person: context.person,
@@ -122,7 +120,9 @@ export function openStatementImport({ getEntries, onSave }) {
               );
             return {
               ...r.entry,
-              name: importedName(context.bank, date, description),
+              name: importedName(description),
+              bank: context.bank,
+              purchase_date: date,
               cents: toCents(el.querySelector("[name=amount]").value),
               category: el.querySelector("[name=category]").value,
             };

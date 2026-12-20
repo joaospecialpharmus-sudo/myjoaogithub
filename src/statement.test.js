@@ -40,14 +40,19 @@ test("preserva duas compras iguais e cria identificadores estáveis diferentes p
     await importId("fake-file", 1),
   );
   const a = {
-    name: importedName("Itaú", "2026-01-01", "LOJA"),
+    name: importedName("LOJA"),
+    bank: "Itaú",
+    purchase_date: "2026-01-01",
     cents: 1000,
     date: "2026-02-01",
     person: "Larissa",
     type: "expense",
   };
+  assert.equal(importedName("  LOJA  "), "LOJA");
   assert.equal(sameEntry(a, { ...a }), true);
   assert.equal(sameEntry(a, { ...a, person: "Eu" }), false);
+  assert.equal(sameEntry(a, { ...a, bank: "Nubank" }), false);
+  assert.equal(sameEntry(a, { ...a, purchase_date: "2026-01-02" }), false);
 });
 test("recompõe linhas do texto por posição sem misturar linhas vizinhas", () => {
   assert.deepEqual(
@@ -118,7 +123,9 @@ test("Uber em dias distintos e centavos diferentes permanece como compras distin
   const { markImportDuplicates } = await import("./statement.js");
   const entry = (id, date, cents = 1195) => ({
     id,
-    name: importedName("Itaú", date, "DL*Uber"),
+    name: importedName("DL*Uber"),
+    bank: "Itaú",
+    purchase_date: date,
     date: "2026-11-10",
     cents,
     person: "Larissa",

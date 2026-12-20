@@ -1,15 +1,15 @@
-// Compatível com as compras já salvas; nenhum novo campo ou migração é necessário.
 export function cardPurchase(entry) {
-  if (entry.type !== "expense") return null;
-  const match = entry.name.match(
-    /^(C6 Bank|Itaú|Nubank|Caixa cartões) · (\d{2})\/(\d{2})\/(\d{4}) · (.+)$/,
-  );
-  if (!match) return null;
+  if (
+    entry.type !== "expense" ||
+    !entry.bank ||
+    !entry.purchase_date ||
+    !entry.name
+  )
+    return null;
   return {
     ...entry,
-    bank: match[1],
-    purchaseDate: `${match[4]}-${match[3]}-${match[2]}`,
-    merchant: match[5],
+    purchaseDate: entry.purchase_date,
+    merchant: entry.name,
   };
 }
 export function summarizeCards(
@@ -21,7 +21,7 @@ export function summarizeCards(
     .filter(Boolean)
     .filter(
       (x) =>
-        (!month || x.date.startsWith(month)) &&
+        (!month || x.purchaseDate.startsWith(month)) &&
         (!bank || x.bank === bank) &&
         (!person || x.person === person),
     );
