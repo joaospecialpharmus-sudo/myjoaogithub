@@ -393,15 +393,14 @@ export async function importId(digest, index) {
     .join("");
   return `${s.slice(0, 8)}-${s.slice(8, 12)}-${s.slice(12, 16)}-${s.slice(16, 20)}-${s.slice(20)}`;
 }
-export function importedName(bank, date, description) {
-  return `${bank} · ${date.split("-").reverse().join("/")} · ${description.trim()}`.slice(
-    0,
-    100,
-  );
+export function importedName(description) {
+  return description.trim().slice(0, 100);
 }
 export function sameEntry(a, b) {
   return (
     a.name === b.name &&
+    a.bank === b.bank &&
+    a.purchase_date === b.purchase_date &&
     a.cents === b.cents &&
     a.date === b.date &&
     a.person === b.person &&
@@ -409,7 +408,7 @@ export function sameEntry(a, b) {
   );
 }
 
-// Compara valores EXATOS e data original na descrição; nunca usa proximidade de valores ou nomes parecidos.
+// Compara valores EXATOS e a data original da compra; nunca usa proximidade de valores ou nomes parecidos.
 // Cada registro antigo só pode explicar uma ocorrência nova, preservando duas corridas legítimas iguais.
 export function markImportDuplicates(rows, existing) {
   const reserved = new Set(

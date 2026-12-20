@@ -9,7 +9,7 @@ Os testes de autenticação usam respostas simuladas; as políticas foram execut
 ## 1. Banco e autorização
 
 1. Crie um projeto Supabase dedicado ao casal, usando senha de banco exclusiva e região adequada.
-2. Abra **SQL Editor → New query** e execute integralmente `supabase/schema.sql` uma vez. O script cria tabelas e políticas dentro de uma transação. Não execute em projeto que já tenha tabelas com os mesmos nomes sem revisar.
+2. Abra **SQL Editor → New query** e execute integralmente `supabase/schema.sql`. O script idempotente cria/atualiza tabelas e políticas dentro de uma transação e migra banco/data de compras antigas gravadas na descrição. Revise previamente qualquer tabela personalizada que use os mesmos nomes.
 3. Em **Authentication → Sign In / Providers**, desative **Allow new users to sign up**. Desative provedores sociais e login anônimo que não for usar. Mantenha login por e-mail/senha; ninguém pode se cadastrar pelo app.
 4. Em **Authentication → Multi-Factor Authentication**, habilite o fator TOTP. A localização exata do menu pode variar. Não habilite SMS.
 5. Configure senha mínima de 14 caracteres, proteção de senhas vazadas se disponível e limites de tentativas de login/verificação no painel. Não aumente limites para contornar bloqueios.

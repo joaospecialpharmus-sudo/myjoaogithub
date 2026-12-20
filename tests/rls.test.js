@@ -13,12 +13,12 @@ test("RLS exige membro autorizado E segundo fator em leituras e escritas", async
     await db.exec(
       `create role anon;create role authenticated;create schema auth;create table auth.users(id uuid primary key);insert into auth.users values('${u1}'),('${u2}'),('${u3}');create function auth.uid() returns uuid language sql stable as $$ select (current_setting('request.jwt.claims',true)::jsonb->>'sub')::uuid $$;create function auth.jwt() returns jsonb language sql stable as $$ select current_setting('request.jwt.claims',true)::jsonb $$;grant usage on schema auth to anon,authenticated;`,
     );
-    await db.exec(
-      await readFile(
-        new URL("../supabase/schema.sql", import.meta.url),
-        "utf8",
-      ),
+    const schema = await readFile(
+      new URL("../supabase/schema.sql", import.meta.url),
+      "utf8",
     );
+    await db.exec(schema);
+    await db.exec(schema);
     await db.exec(`insert into app_members values(1,'${u1}'),(2,'${u2}');`);
     await assert.rejects(db.exec(`insert into app_members values(3,'${u3}')`));
     const login = async (user, aal, role = "authenticated") => {
@@ -32,12 +32,22 @@ test("RLS exige membro autorizado E segundo fator em leituras e escritas", async
     await assert.rejects(db.exec("select * from entries"));
     await login(u1, "aal1");
     assert.equal((await db.query("select * from entries")).rows.length, 0);
-    await assert.rejects(db.exec(`insert into entries values${row}`));
+    await assert.rejects(
+      db.exec(
+        `insert into entries (id,name,type,cents,date,status,person,category) values${row}`,
+      ),
+    );
     await login(u3, "aal2");
-    await assert.rejects(db.exec(`insert into entries values${row}`));
+    await assert.rejects(
+      db.exec(
+        `insert into entries (id,name,type,cents,date,status,person,category) values${row}`,
+      ),
+    );
     assert.equal((await db.query("select * from app_members")).rows.length, 0);
     await login(u1, "aal2");
-    await db.exec(`insert into entries values${row}`);
+    await db.exec(
+      `insert into entries (id,name,type,cents,date,status,person,category) values${row}`,
+    );
     assert.equal((await db.query("select * from entries")).rows.length, 1);
     await db.exec(
       "insert into debts values('20000000-0000-4000-8000-000000000001','Credor teste',100000,'Larissa','open','');insert into debt_offers values('30000000-0000-4000-8000-000000000001','20000000-0000-4000-8000-000000000001',40000,4,'2026-11-01','2026-11-30','');",
@@ -95,6 +105,49 @@ test("RLS exige membro autorizado E segundo fator em leituras e escritas", async
         .ok,
       false,
     );
+  } finally {
+    await db.close();
+  }
+});
+
+test("schema migrates legacy card metadata and can be re-applied", async () => {
+  const db = new PGlite();
+  try {
+    await db.exec(
+      `create role anon;create role authenticated;create schema auth;create table auth.users(id uuid primary key);insert into auth.users values('${u1}');create function auth.uid() returns uuid language sql stable as $$ select (current_setting('request.jwt.claims',true)::jsonb->>'sub')::uuid $$;create function auth.jwt() returns jsonb language sql stable as $$ select current_setting('request.jwt.claims',true)::jsonb $$;grant usage on schema auth to anon,authenticated;`,
+    );
+    await db.exec(`
+      create table public.entries (
+        id uuid primary key,
+        name text not null,
+        type text not null,
+        cents bigint not null,
+        date date not null,
+        status text not null,
+        person text not null,
+        category text not null
+      );
+      insert into public.entries values
+        ('10000000-0000-4000-8000-000000000001','Itaú · 06/10/2026 · Uber Eats','expense',1499,'2026-11-10','pending','Larissa','Transporte'),
+        ('10000000-0000-4000-8000-000000000002','Itaú · 31/02/2026 · Data inválida','expense',1499,'2026-11-10','pending','Larissa','Transporte');
+    `);
+    const schema = await readFile(
+      new URL("../supabase/schema.sql", import.meta.url),
+      "utf8",
+    );
+    await db.exec(schema);
+    await db.exec(schema);
+    const result = await db.query(
+      "select bank,purchase_date,name,created_at from public.entries order by id",
+    );
+    const migrated = result.rows[0];
+    assert.equal(migrated.bank, "Itaú");
+    assert.equal(new Date(migrated.purchase_date).toISOString().slice(0, 10), "2026-10-06");
+    assert.equal(migrated.name, "Uber Eats");
+    assert.ok(migrated.created_at);
+    assert.equal(result.rows[1].bank, null);
+    assert.equal(result.rows[1].purchase_date, null);
+    assert.equal(result.rows[1].name, "Itaú · 31/02/2026 · Data inválida");
   } finally {
     await db.close();
   }

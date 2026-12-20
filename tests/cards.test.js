@@ -1,34 +1,41 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { summarizeCards, cardPurchase } from "../src/cards.js";
+
 const entry = (
   id,
   bank,
   person,
   cents,
-  date = "2026-11-10",
+  dueDate = "2026-11-10",
+  purchaseDate = "2026-11-06",
   status = "pending",
 ) => ({
   id,
-  name: `${bank} · 06/10/2026 · DL*Uber`,
+  name: "DL*Uber",
+  bank,
+  purchase_date: purchaseDate,
   person,
   cents,
-  date,
+  date: dueDate,
   status,
   type: "expense",
   category: "Transporte",
 });
-test("resumo inclui importações anteriores, respeita mês de vencimento, banco e responsável e preserva todas as corridas", () => {
+
+test("resumo usa data da compra, banco e responsável e preserva compras distintas", () => {
   const entries = [
-    entry("a", "Itaú", "Larissa", 1195),
+    entry("a", "Itaú", "Larissa", 1195, "2026-12-10"),
     entry("b", "Itaú", "Larissa", 1196),
+    entry("c", "Itaú", "Larissa", 1195, "2026-11-10", "2026-11-07"),
+    entry("d", "Nubank", "Eu", 2000, "2026-11-20", "2026-11-20", "done"),
+    entry("e", "Itaú", "Larissa", 5000, "2026-11-10", "2026-12-10"),
     {
-      ...entry("c", "Itaú", "Larissa", 1195),
-      name: "Itaú · 07/10/2026 · DL*Uber",
+      ...entry("f", "Itaú", "Larissa", 800),
+      name: "Conta de luz",
+      bank: null,
+      purchase_date: null,
     },
-    entry("d", "Nubank", "Eu", 2000, "2026-11-20", "done"),
-    entry("e", "Itaú", "Larissa", 5000, "2026-12-10"),
-    { ...entry("f", "Itaú", "Larissa", 800), name: "Conta de luz" },
   ];
   const all = summarizeCards(entries, { month: "2026-11" });
   assert.equal(all.count, 4);
@@ -37,6 +44,9 @@ test("resumo inclui importações anteriores, respeita mês de vencimento, banco
   assert.equal(all.paid, 2000);
   assert.equal(all.groups.length, 2);
   assert.equal(all.categories[0].cents, 5586);
+  assert.equal(all.purchases[0].merchant, "DL*Uber");
+  assert.equal(all.purchases[0].purchaseDate, "2026-11-06");
+
   const filtered = summarizeCards(entries, {
     month: "2026-11",
     bank: "Itaú",
@@ -48,9 +58,10 @@ test("resumo inclui importações anteriores, respeita mês de vencimento, banco
   assert.equal(cardPurchase(entries[5]), null);
   assert.equal(cardPurchase({ ...entries[0], type: "income" }), null);
 });
+
 test("filtro vazio não cria totais ou categorias fictícias", () => {
-  const r = summarizeCards([], { month: "2026-11" });
-  assert.equal(r.total, 0);
-  assert.equal(r.count, 0);
-  assert.deepEqual(r.categories, []);
+  const result = summarizeCards([], { month: "2026-11" });
+  assert.equal(result.total, 0);
+  assert.equal(result.count, 0);
+  assert.deepEqual(result.categories, []);
 });

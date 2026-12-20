@@ -12,7 +12,7 @@ npm ci --cache /tmp/financas-npm
 npm run dev
 ```
 
-Sem configuração, o app permanece bloqueado. Leia [o guia de segurança](docs/seguranca.md) para configurar senha + TOTP, cadastro fechado, as duas contas e políticas RLS. Execute [o schema](supabase/schema.sql) uma vez no projeto. Use somente `VITE_SUPABASE_URL` e `VITE_SUPABASE_PUBLISHABLE_KEY` no build; nunca `service_role` ou `sb_secret_…`.
+Sem configuração, o app permanece bloqueado. Leia [o guia de segurança](docs/seguranca.md) para configurar senha + TOTP, cadastro fechado, as duas contas e políticas RLS. Execute [o schema](supabase/schema.sql) no projeto; ele pode ser reaplicado para atualizar tabelas e políticas e migra metadados de compras antigas. Use somente `VITE_SUPABASE_URL` e `VITE_SUPABASE_PUBLISHABLE_KEY` no build; nunca `service_role` ou `sb_secret_…`.
 
 ## Importar e editar
 
@@ -41,11 +41,11 @@ Datas compactas em português e cabeçalhos do C6 são reconhecidos. A leitura t
 
 - Recebimentos e despesas em centavos, responsáveis (incluindo Larissa), categorias, datas e situação.
 - Saldo realizado, previsão do mês e próximos vencimentos.
-- Aba **Cartões** com compras brutas, filtros por banco/responsável/mês de vencimento e categorias. Cartões do mesmo banco e responsável ficam no mesmo grupo.
+- Aba **Cartões** com compras brutas, filtros por banco/responsável/mês da compra e categorias. Cartões do mesmo banco e responsável ficam no mesmo grupo.
 - Dívidas por credor, situação e observações; propostas com valor total, parcelas, consulta e validade, inseridas manualmente.
 - Saída por inatividade na interface, logout, troca de senha e exportação JSON com confirmação.
 
-Compras brutas não são necessariamente o saldo a pagar do boleto. Pagamentos, estornos e saldos anteriores ainda não são conciliados automaticamente. Não cadastre o pagamento integral da fatura como outra despesa junto com suas compras. A data financeira usada na importação é o vencimento informado; a data original fica na descrição. Parcelas futuras não são geradas automaticamente.
+Compras brutas não são necessariamente o saldo a pagar do boleto. Pagamentos, estornos e saldos anteriores ainda não são conciliados automaticamente. Não cadastre o pagamento integral da fatura como outra despesa junto com suas compras. A data financeira usada no fluxo de caixa continua sendo o vencimento informado; banco e data original da compra ficam em colunas próprias, separados da descrição. Parcelas futuras não são geradas automaticamente.
 
 ## Verificação e publicação
 
